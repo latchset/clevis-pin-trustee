@@ -6,6 +6,7 @@ name: "Build and push clevis-pin-trustee container image"
 
 env:
   NAME: "clevis-pin-trustee"
+  BASE: "c10s"
   REGISTRY: "quay.io/trusted-execution-clusters"
 
 on:
@@ -33,12 +34,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Compute image tag
+        id: tag
+        run: echo "tag=${{ env.BASE }}-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+
       - name: Build Trustee image
         id: build-image
         uses: redhat-actions/buildah-build@v3
         with:
           image: ${{ env.NAME }}
-          tags: latest
+          tags: ${{ steps.tag.outputs.tag }}
           containerfiles: |
             Containerfile
           oci: true
