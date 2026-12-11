@@ -489,11 +489,7 @@ fn encrypt(config: &str) -> Result<()> {
 
     attestation_key_handle(&config.attestation_key)?;
 
-    let initdata = config
-        .initdata
-        .as_ref()
-        .map(|s| prepare_initdata(s))
-        .transpose()?;
+    let initdata = build_initdata(&config)?;
 
     let executor = RealCommandExecutor;
     let num_retries = config
@@ -561,20 +557,16 @@ fn generate_local_jwk() -> Result<(Jwk, Key)> {
     Ok((jwk, key))
 }
 
+/// Build the initdata stored in the offline JWE header. Delegates to
+/// `prepare_initdata` (the same normalization the online encrypt path
+/// uses), so stored TOML envelopes taken verbatim from
+/// `clevis luks list` round-trip through offline encrypt unchanged,
+/// preserving the digest the attestation service measures.
 fn build_initdata(config: &Config) -> Result<Option<String>> {
     config
         .initdata
         .as_ref()
-        .map(|s| {
-            let data: BTreeMap<String, String> = serde_json::from_str(s)
-                .map_err(|e| anyhow!("Failed to parse config initdata: {e}"))?;
-            toml::to_string(&Initdata {
-                version: "0.1.0".to_string(),
-                algorithm: "sha256".to_string(),
-                data,
-            })
-            .map_err(|e| anyhow!("Failed to serialize initdata: {e}"))
-        })
+        .map(|s| prepare_initdata(s))
         .transpose()
 }
 
@@ -1249,6 +1241,59 @@ mod tests {
     fn test_initdata_roundtrip_fixpoint() {
         let stored = prepare_initdata(r#"{"foo":"bar"}"#).unwrap();
         assert_eq!(prepare_initdata(&stored).unwrap(), stored);
+    }
+
+    #[test]
+    fn test_build_initdata_wraps_json_input() {
+        let mut config = make_offline_config();
+        config.initdata = Some(r#"{"foo":"bar"}"#.to_string());
+        assert_eq!(
+            build_initdata(&config).unwrap(),
+            Some(
+                "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\nfoo = \"bar\"\n"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_build_initdata_none_when_absent() {
+        let config = make_offline_config();
+        assert_eq!(build_initdata(&config).unwrap(), None);
+    }
+
+    #[test]
+    fn test_build_initdata_stored_toml_verbatim() {
+        // Regression test: a stored TOML envelope taken verbatim from
+        // `clevis luks list` must pass through the offline path
+        // unchanged (byte-for-byte), exactly like the online path,
+        // so the initdata digest measured in the TEE still matches.
+        let stored =
+            "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\nzzz = \"1\"\n  aaa = \"2\"\n";
+        let mut config = make_offline_config();
+        config.initdata = Some(stored.to_string());
+        assert_eq!(build_initdata(&config).unwrap(), Some(stored.to_string()));
+    }
+
+    #[test]
+    fn test_encrypt_offline_stores_initdata_verbatim_in_header() {
+        let stored = "version = \"9.9.9\"\nalgorithm = \"sha512\"\n\n[data]\nfoo = \"bar\"\n";
+        let mut config = make_offline_config();
+        config.initdata = Some(stored.to_string());
+
+        let (jwe_token, _) = encrypt_offline_core(&config, b"passphrase").unwrap();
+
+        let hdr = josekit::jwt::decode_header(&jwe_token).unwrap();
+        let clevis: ClevisHeader =
+            serde_json::from_value(hdr.claim("clevis").unwrap().clone()).unwrap();
+        assert_eq!(clevis.trustee.initdata, Some(stored.to_string()));
+    }
+
+    #[test]
+    fn test_build_initdata_rejects_invalid_input() {
+        let mut config = make_offline_config();
+        config.initdata = Some("not an initdata config".to_string());
+        assert!(build_initdata(&config).is_err());
     }
 
     #[test]
