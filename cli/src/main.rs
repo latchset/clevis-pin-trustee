@@ -21,6 +21,11 @@ use std::{fs, thread};
 const DEFAULT_TRIES: u32 = 10;
 const DELAY: Duration = Duration::from_secs(5);
 
+/// Environment variable that gates offline mode. See
+/// [`offline_mode_allowed`] for why the opt-in cannot come from the
+/// clevis config itself.
+const OFFLINE_ENV_VAR: &str = "CLEVIS_PIN_TRUSTEE_OFFLINE";
+
 // TPM constants
 const TPM_DIR: &str = "/var/tpm";
 const AK_PATH: &str = "/var/tpm/ak.pub";
@@ -484,6 +489,7 @@ fn encrypt(config: &str) -> Result<()> {
     io::stdin().read_to_end(&mut input)?;
 
     if config.offline {
+        offline_mode_allowed(std::env::var(OFFLINE_ENV_VAR).ok().as_deref())?;
         return encrypt_offline(&config, &input);
     }
 
@@ -640,6 +646,30 @@ fn validate_server_url(url: &str) -> Result<()> {
         return Err(anyhow!("server URL '{url}' must include a host"));
     }
     Ok(())
+}
+
+/// Gate offline mode on an opt-in that cannot come from the clevis
+/// config. Clevis passes the whole clevis.trustee object from the
+/// LUKS2 token back to `clevis encrypt trustee` on `luks regen` and
+/// `luks edit`, and the LUKS2 header is not authenticated (nothing
+/// measures it: it sits outside the encrypted root, and the writer
+/// is the host). A tampered header injecting `offline: true` plus an
+/// `offline_key_path` on the unencrypted ESP would otherwise make a
+/// later `regen -q` write the new key file there as root inside the
+/// guest. Clevis passes the environment through to the pin, so
+/// requiring this variable needs no change on the clevis side.
+fn offline_mode_allowed(env_value: Option<&str>) -> Result<()> {
+    if env_value == Some("1") {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "offline mode requested, but {OFFLINE_ENV_VAR} is not set to '1'. \
+             The clevis config is read back from the unauthenticated LUKS2 header \
+             on 'luks regen' and 'luks edit', so offline mode (which writes the key \
+             file at a config-chosen path) is only honored when explicitly enabled \
+             in the environment, e.g.: CLEVIS_PIN_TRUSTEE_OFFLINE=1 clevis luks bind ..."
+        ))
+    }
 }
 
 fn validate_offline_config(config: &Config) -> Result<&str> {
@@ -1517,6 +1547,26 @@ mod tests {
                 .to_string()
                 .contains("offline_key_path is required")
         );
+    }
+
+    #[test]
+    fn test_offline_mode_allowed_with_explicit_enable() {
+        assert!(offline_mode_allowed(Some("1")).is_ok());
+    }
+
+    #[test]
+    fn test_offline_mode_rejected_without_env_var() {
+        let err = offline_mode_allowed(None).unwrap_err().to_string();
+        assert!(err.contains(OFFLINE_ENV_VAR));
+    }
+
+    #[test]
+    fn test_offline_mode_rejected_ambiguous_values() {
+        assert!(offline_mode_allowed(Some("")).is_err());
+        assert!(offline_mode_allowed(Some("0")).is_err());
+        assert!(offline_mode_allowed(Some("true")).is_err());
+        assert!(offline_mode_allowed(Some("yes")).is_err());
+        assert!(offline_mode_allowed(Some("1 ")).is_err());
     }
 
     #[test]
