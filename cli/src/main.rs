@@ -8,9 +8,11 @@ use clap::{Parser, Subcommand};
 use clevis_pin_trustee_lib::*;
 use josekit::jwe::alg::direct::DirectJweAlgorithm::Dir;
 use josekit::jwk::Jwk;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command as StdCommand;
 use std::time::Duration;
@@ -18,6 +20,11 @@ use std::{fs, thread};
 
 const DEFAULT_TRIES: u32 = 10;
 const DELAY: Duration = Duration::from_secs(5);
+
+/// Environment variable that gates offline mode. See
+/// [`offline_mode_allowed`] for why the opt-in cannot come from the
+/// clevis config itself.
+const OFFLINE_ENV_VAR: &str = "CLEVIS_PIN_TRUSTEE_OFFLINE";
 
 // TPM constants
 const TPM_DIR: &str = "/var/tpm";
@@ -478,16 +485,19 @@ fn encrypt(config: &str) -> Result<()> {
     let config: Config =
         serde_json::from_str(config).map_err(|e| anyhow!("Failed to parse config JSON: {}", e))?;
 
-    attestation_key_handle(&config.attestation_key)?;
-
-    let initdata = config
-        .initdata
-        .as_ref()
-        .map(|s| prepare_initdata(s))
-        .transpose()?;
-
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
+
+    if config.offline {
+        offline_mode_allowed(std::env::var(OFFLINE_ENV_VAR).ok().as_deref())?;
+        return encrypt_offline(&config, &input);
+    }
+
+    validate_online_config(&config)?;
+
+    attestation_key_handle(&config.attestation_key)?;
+
+    let initdata = build_initdata(&config)?;
 
     let executor = RealCommandExecutor;
     let num_retries = config
@@ -532,6 +542,221 @@ fn encrypt(config: &str) -> Result<()> {
         .write_all(jwe_token.as_bytes())
         .context("Error writing the token on stdout")?;
     eprintln!("Encryption successful.");
+
+    Ok(())
+}
+
+fn generate_local_jwk() -> Result<(Jwk, Key)> {
+    let mut raw_key = [0u8; 16];
+    rand::rng().fill(&mut raw_key);
+    // Hex-encode to 32 chars matching KBS convention (openssl rand -hex 16).
+    // set_key_value treats the string bytes as raw key material (32 bytes = AES-256).
+    let key_hex = hex::encode(raw_key);
+
+    let key = Key {
+        key_type: "oct".to_string(),
+        key: key_hex.clone(),
+    };
+
+    let mut jwk = Jwk::new("oct");
+    jwk.set_key_value(key_hex);
+    jwk.set_key_operations(vec!["encrypt", "decrypt"]);
+
+    Ok((jwk, key))
+}
+
+/// Build the initdata stored in the offline JWE header. Delegates to
+/// `prepare_initdata` (the same normalization the online encrypt path
+/// uses), so stored TOML envelopes taken verbatim from
+/// `clevis luks list` round-trip through offline encrypt unchanged,
+/// preserving the digest the attestation service measures.
+fn build_initdata(config: &Config) -> Result<Option<String>> {
+    config
+        .initdata
+        .as_ref()
+        .map(|s| prepare_initdata(s))
+        .transpose()
+}
+
+fn encrypt_offline_core(config: &Config, input: &[u8]) -> Result<(String, String)> {
+    let (jwk, key) = generate_local_jwk()?;
+
+    let encrypter = Dir
+        .encrypter_from_jwk(&jwk)
+        .context("Error creating direct encrypter")?;
+
+    let initdata = build_initdata(config)?;
+
+    let private_hdr = ClevisHeader {
+        pin: "trustee".to_string(),
+        trustee: ClevisConfig {
+            servers: config.servers.clone(),
+            path: config.path.clone(),
+            initdata: initdata.clone(),
+            num_retries: config.num_retries.clone(),
+        },
+    };
+
+    let mut hdr = josekit::jwe::JweHeader::new();
+    hdr.set_algorithm("ECDH-ES");
+    hdr.set_content_encryption("A256GCM");
+    hdr.set_claim(
+        "clevis",
+        Some(serde_json::value::to_value(private_hdr).context("Error serializing private header")?),
+    )
+    .context("Error adding clevis claim")?;
+
+    let jwe_token = josekit::jwe::serialize_compact(input, &hdr, &encrypter)
+        .context("Error serializing JWE token")?;
+
+    let key_json = serde_json::to_string(&key).context("Error serializing generated key")?;
+
+    Ok((jwe_token, key_json))
+}
+
+/// Charset allowed in each KBS resource (path) segment, mirroring the
+/// validation the trustee resource backend applies (see ResourceDesc):
+/// ^[a-zA-Z0-9_\-]+[a-zA-Z0-9_\-\.]*
+/// i.e. the segment must be non-empty, start with an alphanumeric,
+/// underscore or hyphen, and may continue with those plus dots.
+fn is_valid_resource_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Validate a server URL for offline bind: it must parse as an
+/// http(s) URL with a host. The online mode discovers invalid URLs
+/// by talking to the KBS; offline mode has no such round-trip, so
+/// the reference is validated here before it is baked into the
+/// JWE header.
+fn validate_server_url(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| anyhow!("server URL '{url}' is not a valid URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(anyhow!(
+                "server URL '{url}' must use the http or https scheme, got '{scheme}'"
+            ));
+        }
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(anyhow!("server URL '{url}' must include a host"));
+    }
+    Ok(())
+}
+
+/// Gate offline mode on an opt-in that cannot come from the clevis
+/// config. Clevis passes the whole clevis.trustee object from the
+/// LUKS2 token back to `clevis encrypt trustee` on `luks regen` and
+/// `luks edit`, and the LUKS2 header is not authenticated (nothing
+/// measures it: it sits outside the encrypted root, and the writer
+/// is the host). A tampered header injecting `offline: true` plus an
+/// `offline_key_path` on the unencrypted ESP would otherwise make a
+/// later `regen -q` write the new key file there as root inside the
+/// guest. Clevis passes the environment through to the pin, so
+/// requiring this variable needs no change on the clevis side.
+fn offline_mode_allowed(env_value: Option<&str>) -> Result<()> {
+    if env_value == Some("1") {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "offline mode requested, but {OFFLINE_ENV_VAR} is not set to '1'. \
+             The clevis config is read back from the unauthenticated LUKS2 header \
+             on 'luks regen' and 'luks edit', so offline mode (which writes the key \
+             file at a config-chosen path) is only honored when explicitly enabled \
+             in the environment, e.g.: CLEVIS_PIN_TRUSTEE_OFFLINE=1 clevis luks bind ..."
+        ))
+    }
+}
+
+/// Validate an online bind config. `offline_key_path` is only
+/// meaningful in offline mode; accepting it silently here would hide
+/// a config that was meant to be offline (e.g. a missing
+/// `"offline": true`), only to fail at bind time against the KBS.
+fn validate_online_config(config: &Config) -> Result<()> {
+    if config.offline_key_path.is_some() {
+        return Err(anyhow!(
+            "offline_key_path is set, but offline is not true: the field is only used in offline mode"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_offline_config(config: &Config) -> Result<&str> {
+    if config.attestation_key.is_some() {
+        return Err(anyhow!(
+            "attestation_key must not be set when offline is true: offline bind never \
+             registers an attestation key (running it on the prep host would register \
+             the prep host's AK under the target's UUID), and the trustee default \
+             policy ties quote verification to AKs registered out-of-band, so the \
+             guest would fail attestation at first boot with nothing pointing at the \
+             dropped field. Provision the registration on the target guest instead."
+        ));
+    }
+    if config.servers.is_empty() {
+        return Err(anyhow!("servers list must not be empty"));
+    }
+    for (i, server) in config.servers.iter().enumerate() {
+        if server.url.is_empty() {
+            return Err(anyhow!("servers[{}].url must not be empty", i));
+        }
+        validate_server_url(&server.url)?;
+        if !server.cert.is_empty() {
+            reqwest::Certificate::from_pem(server.cert.as_bytes())
+                .map_err(|e| anyhow!("servers[{}].cert is not a valid PEM certificate: {e}", i))?;
+        }
+    }
+    let segments: Vec<&str> = config.path.split('/').collect();
+    if segments.len() != 3 || segments.iter().any(|s| s.is_empty()) {
+        return Err(anyhow!(
+            "path must follow the KBS resource format 'repo/type/tag', got: '{}'",
+            config.path
+        ));
+    }
+    for segment in &segments {
+        if !is_valid_resource_segment(segment) {
+            return Err(anyhow!(
+                "path segment '{segment}' does not match the KBS resource charset \
+                 ^[a-zA-Z0-9_-]+[a-zA-Z0-9_-.]*$ (path: '{}')",
+                config.path
+            ));
+        }
+    }
+    config
+        .offline_key_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("offline_key_path is required when offline is true"))
+}
+
+fn write_key_file(key_path: &str, key_json: &str) -> Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(key_path)
+        .with_context(|| format!("Failed to create key file {}", key_path))?;
+    f.write_all(key_json.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn encrypt_offline(config: &Config, input: &[u8]) -> Result<()> {
+    let key_path = validate_offline_config(config)?;
+
+    let (jwe_token, key_json) = encrypt_offline_core(config, input)?;
+
+    write_key_file(key_path, &key_json)
+        .with_context(|| format!("Failed to write key to {}", key_path))?;
+
+    io::stdout()
+        .write_all(jwe_token.as_bytes())
+        .context("Error writing the token on stdout")?;
 
     Ok(())
 }
@@ -1121,5 +1346,482 @@ mod tests {
     fn test_initdata_roundtrip_fixpoint() {
         let stored = prepare_initdata(r#"{"foo":"bar"}"#).unwrap();
         assert_eq!(prepare_initdata(&stored).unwrap(), stored);
+    }
+
+    #[test]
+    fn test_build_initdata_wraps_json_input() {
+        let mut config = make_offline_config();
+        config.initdata = Some(r#"{"foo":"bar"}"#.to_string());
+        assert_eq!(
+            build_initdata(&config).unwrap(),
+            Some(
+                "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\nfoo = \"bar\"\n"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_build_initdata_none_when_absent() {
+        let config = make_offline_config();
+        assert_eq!(build_initdata(&config).unwrap(), None);
+    }
+
+    #[test]
+    fn test_build_initdata_stored_toml_verbatim() {
+        // Regression test: a stored TOML envelope taken verbatim from
+        // `clevis luks list` must pass through the offline path
+        // unchanged (byte-for-byte), exactly like the online path,
+        // so the initdata digest measured in the TEE still matches.
+        let stored =
+            "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\nzzz = \"1\"\n  aaa = \"2\"\n";
+        let mut config = make_offline_config();
+        config.initdata = Some(stored.to_string());
+        assert_eq!(build_initdata(&config).unwrap(), Some(stored.to_string()));
+    }
+
+    #[test]
+    fn test_encrypt_offline_stores_initdata_verbatim_in_header() {
+        let stored = "version = \"9.9.9\"\nalgorithm = \"sha512\"\n\n[data]\nfoo = \"bar\"\n";
+        let mut config = make_offline_config();
+        config.initdata = Some(stored.to_string());
+
+        let (jwe_token, _) = encrypt_offline_core(&config, b"passphrase").unwrap();
+
+        let hdr = josekit::jwt::decode_header(&jwe_token).unwrap();
+        let clevis: ClevisHeader =
+            serde_json::from_value(hdr.claim("clevis").unwrap().clone()).unwrap();
+        assert_eq!(clevis.trustee.initdata, Some(stored.to_string()));
+    }
+
+    #[test]
+    fn test_build_initdata_rejects_invalid_input() {
+        let mut config = make_offline_config();
+        config.initdata = Some("not an initdata config".to_string());
+        assert!(build_initdata(&config).is_err());
+    }
+
+    #[test]
+    fn test_generate_local_jwk_produces_valid_key() {
+        let (jwk, key) = generate_local_jwk().unwrap();
+
+        assert_eq!(key.key_type, "oct");
+        assert!(!key.key.is_empty());
+
+        assert_eq!(key.key.len(), 32);
+        assert!(key.key.chars().all(|c| c.is_ascii_hexdigit()));
+
+        assert_eq!(jwk.key_type(), "oct");
+    }
+
+    #[test]
+    fn test_generate_local_jwk_produces_unique_keys() {
+        let (_, key1) = generate_local_jwk().unwrap();
+        let (_, key2) = generate_local_jwk().unwrap();
+
+        assert_ne!(key1.key, key2.key);
+    }
+
+    fn make_offline_config() -> Config {
+        Config {
+            servers: vec![Server {
+                url: "http://kbs.example.com".to_string(),
+                cert: String::new(),
+            }],
+            path: "test/key/path".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: Some("/tmp/test_key.json".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_encrypt_offline_produces_valid_jwe() {
+        let config = make_offline_config();
+        let plaintext = b"my-secret-luks-passphrase";
+
+        let (jwe_token, key_json) = encrypt_offline_core(&config, plaintext).unwrap();
+
+        let hdr = josekit::jwt::decode_header(&jwe_token).unwrap();
+        let clevis = hdr.claim("clevis").unwrap();
+        let clevis: ClevisHeader = serde_json::from_value(clevis.clone()).unwrap();
+        assert_eq!(clevis.pin, "trustee");
+        assert_eq!(clevis.trustee.servers.len(), 1);
+        assert_eq!(clevis.trustee.servers[0].url, "http://kbs.example.com");
+        assert_eq!(clevis.trustee.path, "test/key/path");
+
+        let key: Key = serde_json::from_str(&key_json).unwrap();
+        assert_eq!(key.key_type, "oct");
+
+        // Simulate the decrypt path: set_key_value(&key.key) matches fetch_and_prepare_jwk
+        let mut jwk = Jwk::new("oct");
+        jwk.set_key_value(&key.key);
+        jwk.set_key_operations(vec!["encrypt", "decrypt"]);
+        let decrypter = Dir.decrypter_from_jwk(&jwk).unwrap();
+        let (payload, _) = josekit::jwe::deserialize_compact(&jwe_token, &decrypter).unwrap();
+        assert_eq!(payload, plaintext);
+    }
+
+    #[test]
+    fn test_encrypt_offline_config_from_json() {
+        let json = r#"{"servers":[{"url":"http://kbs.example.com","cert":""}],"path":"test/key/path","offline":true,"offline_key_path":"/tmp/key.json"}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert!(config.offline);
+        assert_eq!(config.offline_key_path.as_deref(), Some("/tmp/key.json"));
+
+        let (jwe_token, _) = encrypt_offline_core(&config, b"passphrase").unwrap();
+        let hdr = josekit::jwt::decode_header(&jwe_token).unwrap();
+        let clevis = hdr.claim("clevis").unwrap();
+        let clevis: ClevisHeader = serde_json::from_value(clevis.clone()).unwrap();
+        assert_eq!(clevis.pin, "trustee");
+    }
+
+    #[test]
+    fn test_offline_defaults_to_false() {
+        let json =
+            r#"{"servers":[{"url":"http://kbs.example.com","cert":""}],"path":"test/key/path"}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert!(!config.offline);
+        assert!(config.offline_key_path.is_none());
+    }
+
+    #[test]
+    fn test_encrypt_offline_invalid_config() {
+        let result: std::result::Result<Config, _> = serde_json::from_str("not-valid-json");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_encrypt_offline_writes_key_to_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("offline_key.json");
+        let config = Config {
+            servers: vec![Server {
+                url: "http://kbs.example.com".to_string(),
+                cert: String::new(),
+            }],
+            path: "test/key/path".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: Some(key_path.to_str().unwrap().to_string()),
+        };
+
+        let result = encrypt_offline(&config, b"my-passphrase");
+        assert!(result.is_ok());
+
+        let metadata = fs::metadata(&key_path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+        let written = fs::read_to_string(&key_path).unwrap();
+        let key: Key = serde_json::from_str(&written).unwrap();
+        assert_eq!(key.key_type, "oct");
+    }
+
+    #[test]
+    fn test_encrypt_offline_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("existing_key.json");
+        fs::write(&key_path, "old-key").unwrap();
+
+        let config = Config {
+            servers: vec![Server {
+                url: "http://kbs.example.com".to_string(),
+                cert: String::new(),
+            }],
+            path: "test/key/path".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: Some(key_path.to_str().unwrap().to_string()),
+        };
+
+        let result = encrypt_offline(&config, b"my-passphrase");
+        assert!(result.is_err());
+
+        let content = fs::read_to_string(&key_path).unwrap();
+        assert_eq!(content, "old-key");
+    }
+
+    #[test]
+    fn test_encrypt_offline_missing_key_path() {
+        let config = Config {
+            servers: vec![Server {
+                url: "http://kbs.example.com".to_string(),
+                cert: String::new(),
+            }],
+            path: "test/key/path".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: None,
+        };
+
+        let result = encrypt_offline(&config, b"my-passphrase");
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("offline_key_path is required")
+        );
+    }
+
+    #[test]
+    fn test_offline_mode_allowed_with_explicit_enable() {
+        assert!(offline_mode_allowed(Some("1")).is_ok());
+    }
+
+    #[test]
+    fn test_offline_mode_rejected_without_env_var() {
+        let err = offline_mode_allowed(None).unwrap_err().to_string();
+        assert!(err.contains(OFFLINE_ENV_VAR));
+    }
+
+    #[test]
+    fn test_offline_mode_rejected_ambiguous_values() {
+        assert!(offline_mode_allowed(Some("")).is_err());
+        assert!(offline_mode_allowed(Some("0")).is_err());
+        assert!(offline_mode_allowed(Some("true")).is_err());
+        assert!(offline_mode_allowed(Some("yes")).is_err());
+        assert!(offline_mode_allowed(Some("1 ")).is_err());
+    }
+
+    #[test]
+    fn test_validate_offline_config_rejects_attestation_key() {
+        let mut config = make_offline_config();
+        config.attestation_key = Some(AttestationKey {
+            registration: Registration {
+                url: "https://as.example.com".to_string(),
+                cert: String::new(),
+                uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            },
+        });
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("attestation_key"));
+        assert!(msg.contains("target guest"));
+    }
+
+    #[test]
+    fn test_validate_online_config_rejects_offline_key_path() {
+        let mut config = make_offline_config();
+        config.offline = false;
+        // offline_key_path is still set by make_offline_config.
+
+        let result = validate_online_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("offline_key_path"));
+    }
+
+    #[test]
+    fn test_validate_online_config_ok_without_offline_fields() {
+        let mut config = make_offline_config();
+        config.offline = false;
+        config.offline_key_path = None;
+
+        assert!(validate_online_config(&config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_offline_config_empty_servers() {
+        let config = Config {
+            servers: vec![],
+            path: "test/key/path".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: Some("/tmp/key.json".to_string()),
+        };
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("servers list must not be empty")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_empty_url() {
+        let config = Config {
+            servers: vec![Server {
+                url: String::new(),
+                cert: String::new(),
+            }],
+            path: "test/key/path".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: Some("/tmp/key.json".to_string()),
+        };
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("url must not be empty")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_invalid_path() {
+        let config = Config {
+            servers: vec![Server {
+                url: "http://kbs.example.com".to_string(),
+                cert: String::new(),
+            }],
+            path: "only-two/segments".to_string(),
+            initdata: None,
+            num_retries: None,
+            attestation_key: None,
+            offline: true,
+            offline_key_path: Some("/tmp/key.json".to_string()),
+        };
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("repo/type/tag"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_segment_with_space() {
+        let mut config = make_offline_config();
+        config.path = "default/luks/a b".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_dotdot_segment() {
+        let mut config = make_offline_config();
+        config.path = "default/../x".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_with_query_string() {
+        let mut config = make_offline_config();
+        config.path = "a/b/c?x=1".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_leading_dot_segment() {
+        let mut config = make_offline_config();
+        config.path = ".default/luks/tag".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_valid_charset() {
+        let mut config = make_offline_config();
+        config.path = "Kbs_Repo.1/luks-v2/tag.v2".to_string();
+
+        assert_eq!(
+            validate_offline_config(&config).unwrap(),
+            "/tmp/test_key.json"
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_url_without_scheme() {
+        let mut config = make_offline_config();
+        config.servers[0].url = "kbs.example.com:8080".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("http or https scheme")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_url_bad_scheme() {
+        let mut config = make_offline_config();
+        config.servers[0].url = "ftp://kbs.example.com".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("http or https scheme")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_valid_https_url_with_port() {
+        let mut config = make_offline_config();
+        config.servers[0].url = "https://kbs.example.com:8080".to_string();
+
+        assert!(validate_offline_config(&config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_offline_config_cert_not_pem() {
+        let mut config = make_offline_config();
+        config.servers[0].cert = "not a pem".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a valid PEM certificate")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_valid_cert_pem() {
+        // Self-signed ECDSA certificate (CN=clevis-pin-trustee-test),
+        // generated with openssl; Certificate::from_pem accepts the
+        // certificate without the private key.
+        const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBeTCCASCgAwIBAgIUX8R5WDoogM7jeaFLazJv80+6Zs4wCgYIKoZIzj0EAwIw
+IjEgMB4GA1UEAwwXY2xldmlzLXBpbi10cnVzdGVlLXRlc3QwIBcNMjYxMjExMTAx
+NzQ4WhgPMjEyNjExMTcxMDE3NDhaMCIxIDAeBgNVBAMMF2NsZXZpcy1waW4tdHJ1
+c3RlZS10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1lyj8uxdOhXBW7Gf
+CSwStnvzk/D1XQuQNg1CRyvWQSWsRlPHyLeUfUKzQZwumvjBLPSHuUWfsn7U4Enm
+ou6hhaMyMDAwHQYDVR0OBBYEFNOr971ECEux6JEBqEqFTUn7OBunMA8GA1UdEwEB
+/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgU/UAzLymjmVToF8YBTDAiq+LMPAN
+0RR109bBlpYwOC8CIAParwW+TYEqxg0+08A4syo8UZRSA2L9miEEga98JN6Y
+-----END CERTIFICATE-----
+";
+        let mut config = make_offline_config();
+        config.servers[0].cert = TEST_CERT_PEM.to_string();
+
+        assert!(validate_offline_config(&config).is_ok());
     }
 }
