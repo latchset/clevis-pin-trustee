@@ -493,6 +493,8 @@ fn encrypt(config: &str) -> Result<()> {
         return encrypt_offline(&config, &input);
     }
 
+    validate_online_config(&config)?;
+
     attestation_key_handle(&config.attestation_key)?;
 
     let initdata = build_initdata(&config)?;
@@ -672,7 +674,30 @@ fn offline_mode_allowed(env_value: Option<&str>) -> Result<()> {
     }
 }
 
+/// Validate an online bind config. `offline_key_path` is only
+/// meaningful in offline mode; accepting it silently here would hide
+/// a config that was meant to be offline (e.g. a missing
+/// `"offline": true`), only to fail at bind time against the KBS.
+fn validate_online_config(config: &Config) -> Result<()> {
+    if config.offline_key_path.is_some() {
+        return Err(anyhow!(
+            "offline_key_path is set, but offline is not true: the field is only used in offline mode"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_offline_config(config: &Config) -> Result<&str> {
+    if config.attestation_key.is_some() {
+        return Err(anyhow!(
+            "attestation_key must not be set when offline is true: offline bind never \
+             registers an attestation key (running it on the prep host would register \
+             the prep host's AK under the target's UUID), and the trustee default \
+             policy ties quote verification to AKs registered out-of-band, so the \
+             guest would fail attestation at first boot with nothing pointing at the \
+             dropped field. Provision the registration on the target guest instead."
+        ));
+    }
     if config.servers.is_empty() {
         return Err(anyhow!("servers list must not be empty"));
     }
@@ -1567,6 +1592,44 @@ mod tests {
         assert!(offline_mode_allowed(Some("true")).is_err());
         assert!(offline_mode_allowed(Some("yes")).is_err());
         assert!(offline_mode_allowed(Some("1 ")).is_err());
+    }
+
+    #[test]
+    fn test_validate_offline_config_rejects_attestation_key() {
+        let mut config = make_offline_config();
+        config.attestation_key = Some(AttestationKey {
+            registration: Registration {
+                url: "https://as.example.com".to_string(),
+                cert: String::new(),
+                uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            },
+        });
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("attestation_key"));
+        assert!(msg.contains("target guest"));
+    }
+
+    #[test]
+    fn test_validate_online_config_rejects_offline_key_path() {
+        let mut config = make_offline_config();
+        config.offline = false;
+        // offline_key_path is still set by make_offline_config.
+
+        let result = validate_online_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("offline_key_path"));
+    }
+
+    #[test]
+    fn test_validate_online_config_ok_without_offline_fields() {
+        let mut config = make_offline_config();
+        config.offline = false;
+        config.offline_key_path = None;
+
+        assert!(validate_online_config(&config).is_ok());
     }
 
     #[test]
