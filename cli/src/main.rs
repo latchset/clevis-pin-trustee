@@ -606,6 +606,42 @@ fn encrypt_offline_core(config: &Config, input: &[u8]) -> Result<(String, String
     Ok((jwe_token, key_json))
 }
 
+/// Charset allowed in each KBS resource (path) segment, mirroring the
+/// validation the trustee resource backend applies (see ResourceDesc):
+/// ^[a-zA-Z0-9_\-]+[a-zA-Z0-9_\-\.]*
+/// i.e. the segment must be non-empty, start with an alphanumeric,
+/// underscore or hyphen, and may continue with those plus dots.
+fn is_valid_resource_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Validate a server URL for offline bind: it must parse as an
+/// http(s) URL with a host. The online mode discovers invalid URLs
+/// by talking to the KBS; offline mode has no such round-trip, so
+/// the reference is validated here before it is baked into the
+/// JWE header.
+fn validate_server_url(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| anyhow!("server URL '{url}' is not a valid URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(anyhow!(
+                "server URL '{url}' must use the http or https scheme, got '{scheme}'"
+            ));
+        }
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(anyhow!("server URL '{url}' must include a host"));
+    }
+    Ok(())
+}
+
 fn validate_offline_config(config: &Config) -> Result<&str> {
     if config.servers.is_empty() {
         return Err(anyhow!("servers list must not be empty"));
@@ -614,6 +650,11 @@ fn validate_offline_config(config: &Config) -> Result<&str> {
         if server.url.is_empty() {
             return Err(anyhow!("servers[{}].url must not be empty", i));
         }
+        validate_server_url(&server.url)?;
+        if !server.cert.is_empty() {
+            reqwest::Certificate::from_pem(server.cert.as_bytes())
+                .map_err(|e| anyhow!("servers[{}].cert is not a valid PEM certificate: {e}", i))?;
+        }
     }
     let segments: Vec<&str> = config.path.split('/').collect();
     if segments.len() != 3 || segments.iter().any(|s| s.is_empty()) {
@@ -621,6 +662,15 @@ fn validate_offline_config(config: &Config) -> Result<&str> {
             "path must follow the KBS resource format 'repo/type/tag', got: '{}'",
             config.path
         ));
+    }
+    for segment in &segments {
+        if !is_valid_resource_segment(segment) {
+            return Err(anyhow!(
+                "path segment '{segment}' does not match the KBS resource charset \
+                 ^[a-zA-Z0-9_-]+[a-zA-Z0-9_-.]*$ (path: '{}')",
+                config.path
+            ));
+        }
     }
     config
         .offline_key_path
@@ -1534,5 +1584,131 @@ mod tests {
         let result = validate_offline_config(&config);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("repo/type/tag"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_segment_with_space() {
+        let mut config = make_offline_config();
+        config.path = "default/luks/a b".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_dotdot_segment() {
+        let mut config = make_offline_config();
+        config.path = "default/../x".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_with_query_string() {
+        let mut config = make_offline_config();
+        config.path = "a/b/c?x=1".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_leading_dot_segment() {
+        let mut config = make_offline_config();
+        config.path = ".default/luks/tag".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("charset"));
+    }
+
+    #[test]
+    fn test_validate_offline_config_path_valid_charset() {
+        let mut config = make_offline_config();
+        config.path = "Kbs_Repo.1/luks-v2/tag.v2".to_string();
+
+        assert_eq!(
+            validate_offline_config(&config).unwrap(),
+            "/tmp/test_key.json"
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_url_without_scheme() {
+        let mut config = make_offline_config();
+        config.servers[0].url = "kbs.example.com:8080".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("http or https scheme")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_url_bad_scheme() {
+        let mut config = make_offline_config();
+        config.servers[0].url = "ftp://kbs.example.com".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("http or https scheme")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_valid_https_url_with_port() {
+        let mut config = make_offline_config();
+        config.servers[0].url = "https://kbs.example.com:8080".to_string();
+
+        assert!(validate_offline_config(&config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_offline_config_cert_not_pem() {
+        let mut config = make_offline_config();
+        config.servers[0].cert = "not a pem".to_string();
+
+        let result = validate_offline_config(&config);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("not a valid PEM certificate")
+        );
+    }
+
+    #[test]
+    fn test_validate_offline_config_valid_cert_pem() {
+        // Self-signed ECDSA certificate (CN=clevis-pin-trustee-test),
+        // generated with openssl; Certificate::from_pem accepts the
+        // certificate without the private key.
+        const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBeTCCASCgAwIBAgIUX8R5WDoogM7jeaFLazJv80+6Zs4wCgYIKoZIzj0EAwIw
+IjEgMB4GA1UEAwwXY2xldmlzLXBpbi10cnVzdGVlLXRlc3QwIBcNMjYxMjExMTAx
+NzQ4WhgPMjEyNjExMTcxMDE3NDhaMCIxIDAeBgNVBAMMF2NsZXZpcy1waW4tdHJ1
+c3RlZS10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1lyj8uxdOhXBW7Gf
+CSwStnvzk/D1XQuQNg1CRyvWQSWsRlPHyLeUfUKzQZwumvjBLPSHuUWfsn7U4Enm
+ou6hhaMyMDAwHQYDVR0OBBYEFNOr971ECEux6JEBqEqFTUn7OBunMA8GA1UdEwEB
+/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgU/UAzLymjmVToF8YBTDAiq+LMPAN
+0RR109bBlpYwOC8CIAParwW+TYEqxg0+08A4syo8UZRSA2L9miEEga98JN6Y
+-----END CERTIFICATE-----
+";
+        let mut config = make_offline_config();
+        config.servers[0].cert = TEST_CERT_PEM.to_string();
+
+        assert!(validate_offline_config(&config).is_ok());
     }
 }
